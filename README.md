@@ -77,6 +77,8 @@ Flags can appear before or after the argument: `cb -r file.txt` and `cb file.txt
 | Windows Terminal | ✅ Full support |
 | Gnome Terminal / VTE-based | ❌ OSC 52 not implemented |
 
+For the legacy case of gnome-terminal (or another terminal without OSC 52) on an Xorg session, the [`bash-xorg-xclip`](../../tree/bash-xorg-xclip) branch has a pure bash variant of `cb` (plus `cbr`) that uses `xclip` instead of OSC 52.
+
 ## Environment variables
 
 | Variable | Description |
