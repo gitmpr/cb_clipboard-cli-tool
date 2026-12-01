@@ -5,6 +5,7 @@ Tests both executable and sourced function modes with real clipboard verificatio
 """
 
 import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -716,7 +717,7 @@ class CBTester:
         self.test_case("Float string", ["-s", "123.456"], 0, "✓", use_pty=True)
 
     def test_empty_content_edge_cases(self):
-        """Test comprehensive empty content scenarios for OSC 52 empty clipboard functionality"""
+        """Test comprehensive empty content scenarios for empty clipboard functionality"""
         print(f"\n{colored('🕳️ Testing Empty Content Edge Cases', Colors.BOLD)}")
 
         # Test various empty content scenarios
@@ -862,87 +863,70 @@ class CBTester:
         status = "✅" if narrow_result.passed else "❌"
         print(f"   {status} Help adapts to narrow terminal width")
 
-    def run_cb_and_get_osc52(self, args: list[str], stdin_input: str | None = None) -> bytes | None:
-        """Run cb in a PTY and extract the decoded OSC52 clipboard payload bytes.
-
-        Returns the decoded bytes that were sent to the clipboard, or None if no
-        OSC52 sequence was found. An empty-payload OSC52 (clipboard clear) returns b''.
-        """
-        import base64
-        import re
-
+    def run_cb_in_pty(self, args: list[str], shell_cmd: str | None = None) -> None:
+        """Run cb (or a shell command around it) in a PTY and wait for it to exit."""
         test_env = os.environ.copy()
         test_env["CB_ALLOW_NONINTERACTIVE"] = "1"
-
-        cmd = [self.cb_path] + args
-
-        child = pexpect.spawn(cmd[0], cmd[1:], cwd=self.test_dir, timeout=5.0, env=test_env)
-
-        if stdin_input is not None:
-            child.send(stdin_input)
-            child.sendeof()
-
+        if shell_cmd is not None:
+            child = pexpect.spawn(_BASH, ["-c", shell_cmd], cwd=self.test_dir, timeout=5.0, env=test_env)
+        else:
+            child = pexpect.spawn(self.cb_path, args, cwd=self.test_dir, timeout=5.0, env=test_env)
         child.expect(pexpect.EOF)
-        raw = child.before if child.before else b""
         child.close()
 
-        # OSC52 format: ESC ] 52 ; c ; <base64> ESC backslash
-        match = re.search(rb"\x1b]52;c;([A-Za-z0-9+/=]*)\x1b\\", raw)
-        if match is None:
-            return None
-        b64 = match.group(1)
-        if not b64:
-            return b""  # Empty OSC52 = clipboard clear
-        return base64.b64decode(b64)
+    def read_x_clipboard(self) -> bytes | None:
+        """Read the X11 CLIPBOARD selection directly with xclip, bypassing cb."""
+        result = subprocess.run(
+            ["xclip", "-selection", "clipboard", "-out"], capture_output=True, timeout=5
+        )
+        if result.returncode != 0:
+            return b"" if b"not available" in result.stderr else None
+        return result.stdout
+
+    def paste_via_cb(self) -> bytes | None:
+        """Run cb in paste mode (stdin is a TTY, stdout redirected to a file)."""
+        out_file = Path(self.test_dir) / "paste_out.bin"
+        out_file.unlink(missing_ok=True)
+        self.run_cb_in_pty([], shell_cmd=f"{shlex.quote(self.cb_path)} > {shlex.quote(str(out_file))}")
+        return out_file.read_bytes() if out_file.exists() else None
+
+    def record_payload_result(self, name: str, actual: bytes | None, expected: bytes):
+        passed = actual == expected
+        status = "✅" if passed else "❌"
+        detail = "" if passed else f" (got {repr(actual)}, want {repr(expected)})"
+        print(f"   {status} {name}{detail}")
+        self.results.append(TestResult(
+            name=name,
+            passed=passed,
+            expected_exit_code=0,
+            actual_exit_code=0,
+            expected_pattern=repr(expected),
+            actual_output=repr(actual),
+        ))
 
     def test_clipboard_payload_verification(self):
-        """Verify actual OSC52 bytes sent match the expected clipboard content.
+        """Verify the bytes that actually land in the X11 clipboard, and that
+        cb paste mode returns them unchanged.
 
         This is the critical correctness test: it checks what bytes are actually
         written to the clipboard, not just whether the command exits 0 or prints '✓'.
         """
-        print(f"\n{colored('🔬 Testing OSC52 Clipboard Payload Verification', Colors.BOLD)}")
+        print(f"\n{colored('🔬 Testing xclip Clipboard Payload Verification', Colors.BOLD)}")
 
         cases = [
-            # (description, args, stdin_input, expected_bytes)
-            ("String 'hello'", ["-s", "hello"], None, b"hello"),
-            ("Simple file (simple.txt)", ["simple.txt"], None, b"Hello, World!\n"),
-            ("Multiline file (multiline.txt)", ["multiline.txt"], None, b"Line 1\nLine 2\nLine 3\n"),
-            ("No-trailing-newline file", ["no_newline.txt"], None, b"No trailing newline"),
-            ("Unicode file (unicode.txt)", ["unicode.txt"], None, "Hello \U0001f30d Unicode! \xf1o\xf1o\n".encode()),
+            # (description, args, expected_bytes)
+            ("String 'hello'", ["-s", "hello"], b"hello"),
+            ("Simple file (simple.txt)", ["simple.txt"], b"Hello, World!\n"),
+            ("Multiline file (multiline.txt)", ["multiline.txt"], b"Line 1\nLine 2\nLine 3\n"),
+            ("No-trailing-newline file", ["no_newline.txt"], b"No trailing newline"),
+            ("Unicode file (unicode.txt)", ["unicode.txt"], "Hello \U0001f30d Unicode! \xf1o\xf1o\n".encode()),
+            ("Empty string clears clipboard", ["-s", ""], b""),
         ]
 
-        for description, args, stdin_input, expected in cases:
-            payload = self.run_cb_and_get_osc52(args, stdin_input)
-            passed = payload == expected
-            status = "✅" if passed else "❌"
-            detail = ""
-            if not passed:
-                detail = f" (got {repr(payload)}, want {repr(expected)})"
-            print(f"   {status} OSC52 payload: {description}{detail}")
-            self.results.append(TestResult(
-                name=f"OSC52 payload: {description}",
-                passed=passed,
-                expected_exit_code=0,
-                actual_exit_code=0,
-                expected_pattern=repr(expected),
-                actual_output=repr(payload),
-            ))
-
-        # Empty string → OSC52 clear (payload is empty bytes b'')
-        payload = self.run_cb_and_get_osc52(["-s", ""])
-        passed = payload == b""
-        status = "✅" if passed else "❌"
-        detail = "" if passed else f" (got {repr(payload)}, want b'')"
-        print(f"   {status} OSC52 payload: empty string clears clipboard{detail}")
-        self.results.append(TestResult(
-            name="OSC52 payload: empty string clears clipboard",
-            passed=passed,
-            expected_exit_code=0,
-            actual_exit_code=0,
-            expected_pattern="b''",
-            actual_output=repr(payload),
-        ))
+        for description, args, expected in cases:
+            self.run_cb_in_pty(args)
+            self.record_payload_result(f"Clipboard payload: {description}", self.read_x_clipboard(), expected)
+            self.record_payload_result(f"Paste round-trip: {description}", self.paste_via_cb(), expected)
 
     def run_all_tests(self):
         """Run the complete comprehensive test suite including extended tests"""

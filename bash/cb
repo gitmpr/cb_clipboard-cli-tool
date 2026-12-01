@@ -1,13 +1,12 @@
 #!/usr/bin/env bash
 
-# cb - Universal clipboard utility with clean modular structure
-# Simplified version to avoid complex nesting and syntax issues
+# cb - Clipboard utility for X11 sessions, backed by xclip
+# Variant for terminals without OSC 52 support (e.g. gnome-terminal on Xorg)
 
 # =============================================================================
 # CONSTANTS AND CONFIGURATION
 # =============================================================================
 
-readonly OSC52_TIMEOUT_DEFAULT=2.0
 readonly COLOR_RESET=$'\033[0m'
 readonly COLOR_ACCENT=$'\033[0;93m'      # Bright yellow
 readonly COLOR_SUCCESS=$'\033[0;92m'     # Bright green
@@ -56,38 +55,55 @@ success() {
 # CORE FUNCTIONALITY
 # =============================================================================
 
+require_xclip() {
+    command -v xclip >/dev/null 2>&1 || error_exit "xclip is not installed (required for clipboard access)"
+    [[ -n "${DISPLAY:-}" ]] || error_exit "DISPLAY is not set: xclip needs an X11 session"
+}
+
 copy_to_clipboard() {
     local content="$1"
-    local b64_content
 
-    # Check if stderr is connected to a terminal for OSC 52 sequences
-    if [[ ! -t 2 ]]; then
-        error_exit "Cannot copy to clipboard: stderr must be connected to a terminal for OSC 52 sequences"
-    fi
+    require_xclip
+    debug_log "Copying ${#content} characters via xclip"
 
-    if [[ ${#content} -eq 0 ]]; then
-        b64_content=""  # Empty string to clear clipboard
-    else
-        b64_content=$(printf '%s' "$content" | base64 -w0)
-    fi
+    # xclip forks a background process that owns the selection until another
+    # program takes it over. setsid moves it out of the terminal session so it
+    # survives the terminal closing (SIGHUP). Its stdout/stderr are redirected
+    # so it never holds the terminal or a caller's pipe open.
+    local err_file
+    err_file=$(mktemp) || error_exit "Failed to create temporary file"
 
-    if [[ -n "$b64_content" ]]; then
-        printf '\033]52;c;%s\033\\' "$b64_content" >&2
-    else
-        # Send empty OSC 52 to clear clipboard
-        printf '\033]52;c;\033\\' >&2
+    if ! printf '%s' "$content" | setsid xclip -selection clipboard -in >/dev/null 2>"$err_file"; then
+        local err
+        err=$(<"$err_file")
+        rm -f "$err_file"
+        error_exit "xclip failed to set the clipboard: $err"
     fi
+    rm -f "$err_file"
 }
 
 paste_from_clipboard() {
-    local script_dir=$(dirname "${BASH_SOURCE[0]}")
+    require_xclip
+    debug_log "Reading clipboard via xclip"
 
-    command -v python3 >/dev/null 2>&1 || error_exit "python3 required for paste functionality"
+    local err_file
+    err_file=$(mktemp) || error_exit "Failed to create temporary file"
 
-    debug_log "Attempting to paste from clipboard with timeout: ${OSC52_TIMEOUT_DEFAULT}s"
+    if xclip -selection clipboard -out 2>"$err_file"; then
+        rm -f "$err_file"
+        return 0
+    fi
 
-    python3 "$script_dir/cb_osc52_paste.py" "$OSC52_TIMEOUT_DEFAULT"
-    return $?
+    local err
+    err=$(<"$err_file")
+    rm -f "$err_file"
+
+    # An empty or unowned clipboard has no target to convert; treat it as empty
+    if [[ "$err" == *"target"*"not available"* ]]; then
+        debug_log "Clipboard is empty"
+        return 0
+    fi
+    error_exit "xclip failed to read the clipboard: $err"
 }
 
 get_absolute_path() {
@@ -343,7 +359,7 @@ ${COLOR_CYAN}│${COLOR_RESET} ${COLOR_WARNING}Usage:${COLOR_RESET} ${COLOR_WHIT
 ${COLOR_CYAN}│${COLOR_RESET}                                                                            ${COLOR_CYAN}│${COLOR_RESET}
 ${COLOR_CYAN}│${COLOR_RESET} ${COLOR_WARNING}Description:${COLOR_RESET}                                                               ${COLOR_CYAN}│${COLOR_RESET}
 ${COLOR_CYAN}│${COLOR_RESET} Copies text or file contents to the clipboard or pastes clipboard contents ${COLOR_CYAN}│${COLOR_RESET}
-${COLOR_CYAN}│${COLOR_RESET} depending on output destination. Works via OSC 52 escape sequences.        ${COLOR_CYAN}│${COLOR_RESET}
+${COLOR_CYAN}│${COLOR_RESET} depending on output destination. Uses xclip (requires an X11 session).     ${COLOR_CYAN}│${COLOR_RESET}
 ${COLOR_CYAN}│${COLOR_RESET} Designed for interactive terminal use only (not scripts).                  ${COLOR_CYAN}│${COLOR_RESET}
 ${COLOR_CYAN}│${COLOR_RESET}                                                                            ${COLOR_CYAN}│${COLOR_RESET}
 ${COLOR_CYAN}│${COLOR_RESET} ${COLOR_WARNING}Copy Modes:${COLOR_RESET}                                                                ${COLOR_CYAN}│${COLOR_RESET}
@@ -392,7 +408,7 @@ show_help_simple() {
     echo
     echo "${COLOR_WARNING}Description:${COLOR_RESET}"
     echo "  Copies text or file contents to the clipboard or pastes clipboard contents"
-    echo "  depending on output destination. Works via OSC 52 escape sequences."
+    echo "  depending on output destination. Uses xclip (requires an X11 session)."
     echo "  Designed for interactive terminal use only (not scripts)."
     echo
     echo "${COLOR_WARNING}Copy Modes:${COLOR_RESET}"
@@ -444,8 +460,8 @@ cb() {
                 debug_log "Allowing stdout redirect from terminal"
             else
                 # No proper terminal environment - likely running in a script
-                echo "Error: cb is designed for interactive use only. It will not work correctly in scripts due to OSC 52 terminal requirements." >&2
-                echo "Hint: cb is meant for terminal users, not automation. Use other clipboard tools for scripting." >&2
+                echo "Error: cb is designed for interactive use only. It picks copy or paste mode from the terminal state of stdin/stdout, which is ambiguous in scripts." >&2
+                echo "Hint: cb is meant for terminal users, not automation. Use xclip directly for scripting." >&2
                 return 1
             fi
         fi

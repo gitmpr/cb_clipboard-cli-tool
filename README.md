@@ -1,9 +1,23 @@
-# cb: clipboard copy/paste CLI tool
-This tool was made because of dissatisfaction with existing cli tools. They either require too long commands/flags, require a remote agent when wanting to interact with the local clipboard, or simply do not work at all over ssh.
+# cb: clipboard CLI tool (bash, Xorg, xclip variant)
 
-`cb` is a minimal clipboard tool for the terminal that works wherever your terminal works, including SSH sessions, inside tmux, in containers, and on remote machines, without any special setup on the remote side.
+This branch is a legacy variant of [cb](../../tree/main) for environments where the terminal does not support OSC 52, such as gnome-terminal (and other VTE-based terminals) on an Xorg session. Instead of OSC 52 escape sequences, it reads and writes the X11 clipboard with `xclip`.
 
-It uses OSC 52 terminal escape sequences, which means the clipboard operation travels through the terminal connection itself. The command is kept intentionally minimal: `cb` figures out whether to copy or paste based on how you invoke it, so there is nothing extra to remember. Every operation prints a short confirmation to stderr: what was copied, how many lines and characters, so you always know the action actually happened.
+It is pure bash. The Go binary and the fish implementation live on the `main` branch only.
+
+Trade-off compared to `main`: clipboard access goes through the local X server, so it does not work over SSH or inside containers without X forwarding.
+
+## Requirements
+
+- bash
+- `xclip`
+- An X11 session (`DISPLAY` must be set)
+- `setsid` (util-linux)
+
+## Tools
+
+### cb
+
+Copies or pastes depending on how it is invoked.
 
 ```
 echo "some text" | cb          # copy from stdin
@@ -13,47 +27,8 @@ cb -s file.txt                 # force copy as string (not file contents)
 cb -r file.txt                 # copy absolute path of file
 cb | grep pattern              # paste to a command
 cb > output.txt                # paste to file
+echo -n "" | cb                # clear the clipboard
 ```
-
-## Copy vs paste, how cb decides
-
-`cb` detects the right mode automatically based on how it is called:
-
-| Invocation | Behaviour |
-|------------|-----------|
-| `cb file.txt` | Copy file contents |
-| `cb "some string"` | Copy literal string (if not an existing file path) |
-| `cb -s anything` | Always copy as literal string |
-| `cb -r file.txt` | Copy absolute real path of file |
-| `echo text \| cb` | Copy from stdin |
-| `cb \| cmd` | Paste clipboard to command |
-| `cb > file` | Paste clipboard to file |
-
-## Installation
-
-### Pre-built binary (Linux x86_64)
-
-Download from the [latest release](../../releases/latest):
-
-```bash
-curl -L https://github.com/gitmpr/cb_clipboard-cli-tool/releases/latest/download/cb -o ~/.local/bin/cb
-chmod +x ~/.local/bin/cb
-```
-
-Make sure `~/.local/bin` is on your PATH.
-
-### Build from source
-
-Requires Go 1.21+:
-
-```bash
-git clone https://github.com/gitmpr/cb_clipboard-cli-tool.git
-cd cb_clipboard-cli-tool/golang
-go build -o cb .
-mv cb ~/.local/bin/cb
-```
-
-## Options
 
 | Flag | Description |
 |------|-------------|
@@ -61,21 +36,37 @@ mv cb ~/.local/bin/cb
 | `-r` | Copy the absolute path of the file instead of its contents |
 | `-h` | Show help |
 
-Flags can appear before or after the argument: `cb -r file.txt` and `cb file.txt -r` both work.
+Flags can appear before or after the argument. `cb` is meant for interactive use, since it picks copy or paste mode from whether stdin and stdout are terminals.
 
-## Terminal emulator support
+### cbr
 
-`cb` requires a terminal emulator that supports OSC 52. As of April 2026:
+Copies the real path of a file, or of the current directory when called without an argument. Directories get a trailing slash.
 
-| Terminal | OSC 52 support |
-|----------|---------------|
-| Ghostty | ✅ Full support |
-| WezTerm | ✅ Full support |
-| Alacritty | ✅ Full support |
-| kitty | ✅ Full support |
-| iTerm2 | ✅ Full support |
-| Windows Terminal | ✅ Full support |
-| Gnome Terminal / VTE-based | ❌ OSC 52 not implemented |
+```
+cbr                            # copy $PWD/
+cbr notes.txt                  # copy /abs/path/to/notes.txt
+```
+
+## Installation
+
+Both scripts work as standalone executables or as sourced bash functions.
+
+```bash
+cp bash/cb bash/cbr ~/.local/bin/
+```
+
+or, in `~/.bashrc`:
+
+```bash
+source /path/to/bash/cb
+source /path/to/bash/cbr
+```
+
+## How it works
+
+Copying pipes the content into `xclip -selection clipboard -in`. xclip forks a background process that owns the selection until another program takes it over. It is started under `setsid` so the clipboard survives closing the terminal, and its output streams are detached so it never holds a pipe open.
+
+Pasting runs `xclip -selection clipboard -out`. An empty clipboard pastes as empty output.
 
 ## Environment variables
 
@@ -83,10 +74,14 @@ Flags can appear before or after the argument: `cb -r file.txt` and `cb file.txt
 |----------|-------------|
 | `CB_DEBUG` | Set to `1` to enable debug output |
 
+## Testing
 
-## Shell script versions
+The test suite needs `python3`, `pexpect`, `xclip` and an X display. Run it against a throwaway Xvfb display so your real clipboard is left alone:
 
-This project started out as shell scripts, that were later ported to a native golang binary executable. The shell script implementations with identical behaviour are available in `bash/` and `fish/`. They can be sourced directly into your shell session or placed on your PATH, but do require a python helper function script that spawns a PTY for simulating OSC 52 input for clipboard reading
+```bash
+cd bash
+xvfb-run -a python3 cb_test_framework.py --cb-path ./cb
+```
 
 ## License
 

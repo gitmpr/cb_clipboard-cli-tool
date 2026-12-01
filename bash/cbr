@@ -1,0 +1,50 @@
+#!/usr/bin/env bash
+
+# cbr - Copy the realpath of a file (or the current directory if no argument)
+# to the X11 clipboard via xclip. Directories get a trailing slash.
+#
+# Can be run as an executable or sourced to define a cbr function.
+
+cbr() {
+    local target
+    case $# in
+        0) target=$PWD ;;
+        1) target=$1 ;;
+        *)
+            echo "Usage: cbr [file]" >&2
+            return 1
+            ;;
+    esac
+
+    if ! command -v xclip >/dev/null 2>&1; then
+        echo "Error: xclip is not installed (required for clipboard access)" >&2
+        return 1
+    fi
+    if [[ -z "${DISPLAY:-}" ]]; then
+        echo "Error: DISPLAY is not set: xclip needs an X11 session" >&2
+        return 1
+    fi
+
+    local fpath
+    if ! fpath=$(realpath -- "$target" 2>/dev/null); then
+        echo "Error: Could not resolve realpath for '$target'" >&2
+        return 2
+    fi
+    if [[ -d "$fpath" && "$fpath" != */ ]]; then
+        fpath="$fpath/"
+    fi
+
+    # setsid keeps xclip's background selection owner alive when the terminal
+    # closes; redirects keep it from holding the terminal or a caller's pipe open
+    if ! printf '%s' "$fpath" | setsid xclip -selection clipboard -in >/dev/null 2>&1; then
+        echo "Error: xclip failed to set the clipboard" >&2
+        return 1
+    fi
+
+    echo "Copied to clipboard: "$'\033[32m'"$fpath"$'\033[0m'
+}
+
+# Only execute if script is run directly (not sourced)
+if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
+    cbr "$@"
+fi
